@@ -4,7 +4,6 @@ import cors from "cors";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import crypto from "crypto";
 import { fileURLToPath } from "url";
 import { MongoClient, ObjectId } from "mongodb";
 import { createRemoteJWKSet, jwtVerify } from "jose";
@@ -115,6 +114,7 @@ let db;
 let studiosCollection;
 let bookingsCollection;
 let wishlistsCollection;
+let uploadsCollection;
 
 function timeToMinutes(timeStr) {
   if (typeof timeStr !== "string" || !/^\d{2}:\d{2}$/.test(timeStr)) {
@@ -182,6 +182,7 @@ async function connectToMongoDB() {
   studiosCollection = db.collection("studios");
   bookingsCollection = db.collection("bookings");
   wishlistsCollection = db.collection("wishlists");
+  uploadsCollection = db.collection("uploads");
   console.log("Connected to MongoDB (studiospace database).");
   await seedDatabaseIfEmpty();
 }
@@ -247,6 +248,25 @@ app.get("/api/health", (_req, res) => {
   res.json({ ok: true, timestamp: new Date().toISOString() });
 });
 
+// Ignore a localhost SERVER_PUBLIC_URL when the request came through a deployed host.
+function getPublicServerBase(req) {
+  const host = req.get("x-forwarded-host") || req.get("host") || "";
+  const proto = (req.get("x-forwarded-proto") || req.protocol || "https")
+    .split(",")[0]
+    .trim();
+  let configured = "";
+  try {
+    configured = new URL((process.env.SERVER_PUBLIC_URL || "").trim()).origin;
+  } catch {
+    // Missing or malformed env value: fall back to the request host below.
+  }
+  const configuredIsLocal =
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(configured);
+  const requestIsLocal = /^(localhost|127\.0\.0\.1)(:|\/|$)/i.test(host);
+  if (configured && !(configuredIsLocal && !requestIsLocal)) return configured;
+  return host ? `${proto}://${host}` : `http://localhost:${port}`;
+}
+
 // Image upload endpoint supporting PostImage upload + reliable local hosted fallback
 app.post("/api/upload", verifyJWT, async (req, res) => {
   try {
@@ -298,24 +318,42 @@ app.post("/api/upload", verifyJWT, async (req, res) => {
       }
     }
 
-    // Reliable local hosted image fallback
-    const ext = mimeType.includes("jpeg") || mimeType.includes("jpg")
-      ? "jpg"
-      : mimeType.includes("webp")
-      ? "webp"
-      : "png";
-    const safeName = `${Date.now()}-${crypto.randomBytes(6).toString("hex")}.${ext}`;
-    fs.writeFileSync(path.join(uploadsDir, safeName), buffer);
-
-    const serverBase =
-      process.env.SERVER_PUBLIC_URL || `http://localhost:${port}`;
+    // Persistent fallback when PostImage API key is not configured: store the
+    // image in MongoDB so it survives serverless cold starts.
+    const inserted = await uploadsCollection.insertOne({
+      data: buffer,
+      mimeType,
+      fileName,
+      createdAt: new Date().toISOString(),
+    });
+    const serverBase = getPublicServerBase(req);
     return res.json({
-      url: `${serverBase}/uploads/${safeName}`,
+      url: `${serverBase}/api/uploads/${inserted.insertedId}`,
       provider: "studiospace-storage",
     });
   } catch (err) {
     console.error("Upload error:", err);
     return res.status(500).json({ error: "Failed to upload image." });
+  }
+});
+
+app.get("/api/uploads/:id", async (req, res) => {
+  try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(404).json({ error: "Image not found." });
+    }
+    const file = await uploadsCollection.findOne({
+      _id: new ObjectId(req.params.id),
+    });
+    if (!file?.data) {
+      return res.status(404).json({ error: "Image not found." });
+    }
+    res.set("Content-Type", file.mimeType || "image/png");
+    res.set("Cache-Control", "public, max-age=31536000, immutable");
+    res.send(Buffer.isBuffer(file.data) ? file.data : Buffer.from(file.data.buffer));
+  } catch (err) {
+    console.error("Image fetch error:", err);
+    res.status(500).json({ error: "Failed to load image." });
   }
 });
 
@@ -539,6 +577,8 @@ app.patch("/api/studios/:id", verifyJWT, async (req, res) => {
         nextGallery.unshift(primary);
       }
       updateFields.gallery = nextGallery;
+    } else if (updateFields.imageUrl) {
+      updateFields.gallery = [updateFields.imageUrl];
     }
     if (amenities !== undefined && Array.isArray(amenities)) {
       updateFields.amenities = amenities.map(String);
